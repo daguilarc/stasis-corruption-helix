@@ -1,0 +1,5 @@
+# full-resolution renders and generated parity data stay local
+renders/
+tools/parity-data/
+__pycache__/
+.DS_Store

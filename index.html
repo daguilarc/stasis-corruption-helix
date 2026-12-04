@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stasis-corruption-helix</title>
+<meta name="description" content="stasis-corruption-helix">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #fallback { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+  #track {
+    position: fixed; left: 10px; bottom: 8px; width: 260px; height: 20px; border: 0;
+    opacity: 0.28; transition: opacity 0.4s ease;
+  }
+  #track:hover, #track:focus-within { opacity: 0.9; }
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="stasis-corruption-helix visualizer"></canvas>
+<img id="fallback" alt="stasis-corruption-helix">
+<iframe id="track" title="stasis-corruption-helix on SoundCloud" scrolling="no" allow="autoplay; encrypted-media"
+  src="https://w.soundcloud.com/player/?url=https%3A//soundcloud.com/diegomanuel92/stasis-corruption-helix&amp;color=%23888888&amp;inverse=true&amp;auto_play=false&amp;show_user=false&amp;show_artwork=false"></iframe>
+<script type="module">
+import { createHelix, randomScene, knobsAt } from "./helix.js";
+
+const SCENE_SECS = 45;     // python --watch default
+const T_OFFSET = 45;       // knob phases of the live view's seed-2 scene (t in [45, 90))
+const MAX_FPS = 30;
+const MAX_PIXELS = 1920 * 1080;
+// Internal resolution steps, chosen from measured render cost (not rAF spacing,
+// which is quantised by the display's refresh rate). Each step change rebuilds
+// the GPU targets once; a cooldown keeps it from oscillating.
+const LEVELS = [1, 0.85, 0.7, 0.55, 0.42];
+const COST_HIGH = 26, COST_LOW = 13, COOLDOWN_MS = 3000;
+
+const canvas = document.getElementById("view");
+let running = true;
+const showFallback = (err) => {
+  if (err) console.error(err);
+  running = false;
+  canvas.style.display = "none";
+  const img = document.getElementById("fallback");
+  img.src = "./fallback.jpg";
+  img.style.display = "block";
+};
+canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); running = false; });
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+
+let helix = null;
+try { helix = createHelix(canvas); } catch (e) { showFallback(e); }
+
+if (helix) {
+  let opening;
+  try {
+    const r = await fetch("./seed2.json");
+    if (!r.ok) throw new Error(`seed2.json: HTTP ${r.status}`);
+    opening = await r.json();
+  } catch (e) { console.error(e); opening = randomScene(); }
+  const scenes = [opening];
+  const sceneFor = (i) => { while (scenes.length <= i) scenes.push(randomScene()); return scenes[i]; };
+
+  let level = 0, last = -Infinity, lastChange = 0, costSum = 0, costN = 0, failures = 0;
+  const start = performance.now();
+  const frame = (now) => {
+    if (!running) return;
+    requestAnimationFrame(frame);
+    if (now - last < 1000 / MAX_FPS - 2) return;
+    last = now;
+
+    const cssW = window.innerWidth, cssH = window.innerHeight;
+    const cap = Math.min(1, Math.sqrt(MAX_PIXELS / (cssW * cssH)));
+    const s = cap * LEVELS[level];
+    const W = Math.max(64, Math.round(cssW * s)), H = Math.max(64, Math.round(cssH * s));
+    const elapsed = Math.max(0, (now - start) / 1000);
+    const t0 = performance.now();
+    try {
+      helix.renderFrame(sceneFor(Math.floor(elapsed / SCENE_SECS)), knobsAt(T_OFFSET + elapsed), W, H);
+      failures = 0;
+    } catch (e) {
+      console.error(e);
+      if (++failures >= 3) showFallback();
+      return;
+    }
+    costSum += performance.now() - t0; costN++;
+    if (now - lastChange > COOLDOWN_MS && costN >= 20) {
+      const cost = costSum / costN;
+      if (cost > COST_HIGH && level < LEVELS.length - 1) { level++; lastChange = now; }
+      else if (cost < COST_LOW && level > 0) { level--; lastChange = now; }
+      costSum = 0; costN = 0;
+    }
+  };
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

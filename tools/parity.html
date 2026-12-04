@@ -1,0 +1,68 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>helix parity</title>
+<style>body{background:#111;color:#ddd;font:12px ui-monospace,Menlo,monospace;padding:12px}canvas{display:none}</style>
+</head><body>
+<pre id="log">running... (needs tools/make_parity_data.sh output in tools/parity-data/)</pre>
+<canvas id="c"></canvas>
+<script type="module">
+// GPU vs references:
+//  1. GLSL fuegoize() vs the C++ Fuegoize dump (bit comparison, both FMA modes)
+//  2. full GPU frame vs python render of the same scene JSON, per seed
+import { createHelix, sceneKnobs } from "../helix.js";
+const D = "./parity-data/";
+const log = document.getElementById("log");
+const out = [];
+const say = (s) => { out.push(s); log.textContent = out.join("\n"); };
+const helix = createHelix(document.getElementById("c"));
+const gl = helix.gl;
+
+const bin = async (f, T) => new T(await (await fetch(D + f)).arrayBuffer());
+const cases = await bin("fuego_cases.bin", Float32Array);
+const gpu = new Uint32Array(helix.fuegoizeCases(cases).buffer);
+for (const mode of ["fma", "nofma"]) {
+  const exp = await bin(`fuego_expected_${mode}.bin`, Uint32Array);
+  let bad = 0, intBad = 0;
+  for (let i = 0; i < exp.length; i++) {
+    if (gpu[i] !== exp[i]) {
+      bad++;
+      const g = new Float32Array(new Uint32Array([gpu[i]]).buffer)[0];
+      const e = new Float32Array(new Uint32Array([exp[i]]).buffer)[0];
+      if (Math.floor(g * 255 + 1e-3) !== Math.floor(e * 255 + 1e-3)) intBad++;   // scrambled integer part differs
+    }
+  }
+  say(`fuegoize vs C++ (${mode}): ${exp.length} cases, ${bad} float mismatches, ${intBad} with a different 8-bit integer part`);
+}
+
+const size = parseInt((await (await fetch(D + "info.txt")).text()).split(" ")[1]);
+const pyPixels = async (s) => {
+  const img = new Image(); img.src = D + `py${s}.png`; await img.decode();
+  const cv = new OffscreenCanvas(size, size), ctx = cv.getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  return ctx.getImageData(0, 0, size, size).data;
+};
+const results = [];
+for (let s = 1; s <= 12; s++) {
+  const scene = await (await fetch(D + `scene${s}.json`)).json();
+  helix.renderFrame(scene, sceneKnobs(scene), size, size, { grid: size });   // exact equalisation
+  const g = new Uint8Array(size * size * 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, g);
+  const p = await pyPixels(s);
+  let exact = 0, near = 0, sum = 0;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const gi = ((size - 1 - y) * size + x) * 4, pi = (y * size + x) * 4;   // GL rows are bottom-up
+    let m = 0;
+    for (let c = 0; c < 3; c++) { const d = Math.abs(g[gi + c] - p[pi + c]); m = Math.max(m, d); sum += d; }
+    if (m === 0) exact++;
+    if (m <= 8) near++;
+  }
+  const n = size * size;
+  const r = { seed: s, scene: `${scene.fractal}/${scene.tessellation}`, exact: +(100 * exact / n).toFixed(2),
+              within8: +(100 * near / n).toFixed(2), meanAbs: +(sum / (3 * n)).toFixed(2) };
+  results.push(r);
+  say(`seed ${String(s).padStart(2)} ${r.scene.padEnd(24)} exact ${r.exact}%  within±8 ${r.within8}%  mean|Δ| ${r.meanAbs}`);
+}
+window.parityResults = results;
+say("done");
+</script>
+</body></html>

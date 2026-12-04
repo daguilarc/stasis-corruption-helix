@@ -1,0 +1,41 @@
+<!doctype html><html><head><meta charset="utf-8"><title>helix stages</title>
+<style>body{background:#111;color:#ddd;font:12px ui-monospace,Menlo,monospace;padding:12px}canvas{display:none}</style>
+</head><body><pre id="log">running...</pre><canvas id="c"></canvas>
+<script type="module">
+// Stage-by-stage GPU vs Python for the diagnostic seeds (dumps from make_parity_data.sh).
+import { createHelix, sceneKnobs } from "../helix.js";
+const D = "./parity-data/", log = document.getElementById("log"), out = [];
+const say = (s) => { out.push(s); log.textContent = out.join("\n"); };
+const helix = createHelix(document.getElementById("c"));
+const size = parseInt((await (await fetch(D + "info.txt")).text()).split(" ")[1]);
+const bin = async (f) => new Float32Array(await (await fetch(D + f)).arrayBuffer());
+const stats = (name, py, gpu, ch, tol = 1e-4) => {      // gpu: RGBA interleaved, channel ch
+  let eq = 0, big = 0, maxd = 0, sum = 0;
+  for (let i = 0; i < py.length; i++) {
+    const d = Math.abs(py[i] - gpu[4 * i + ch]);
+    if (d <= tol) eq++;
+    if (d > 0.02) big++;
+    maxd = Math.max(maxd, d); sum += d;
+  }
+  const n = py.length;
+  say(`  ${name.padEnd(10)} |d|<=${tol}: ${(100 * eq / n).toFixed(2)}%   |d|>0.02: ${(100 * big / n).toFixed(2)}%   mean ${(sum / n).toExponential(2)}  max ${maxd.toFixed(4)}`);
+};
+for (const s of [2, 9]) {
+  const scene = await (await fetch(D + `scene${s}.json`)).json();
+  helix.renderFrame(scene, sceneKnobs(scene), size, size, { grid: size });   // exact equalisation
+  const g = helix.readStages();
+  say(`seed ${s} ${scene.fractal}/${scene.tessellation}`);
+  stats("edge", await bin(`dbg${s}_edge.bin`), g.field, 0);
+  stats("page", await bin(`dbg${s}_page.bin`), g.field, 3, 0);
+  stats("tile_hash", await bin(`dbg${s}_tile_hash.bin`), g.field, 2, 1e-6);
+  const fr = await bin(`dbg${s}_fv_raw.bin`);
+  let mask = 0; for (let i = 0; i < fr.length; i++) if ((fr[i] > 0) === (g.field[4 * i + 1] > 0)) mask++;
+  say(`  out-mask agreement ${(100 * mask / fr.length).toFixed(2)}%`);
+  stats("fv_eq", await bin(`dbg${s}_fv_eq.bin`), g.base, 1, 0.01);
+  stats("yE", await bin(`dbg${s}_yE.bin`), g.state, 0);
+  stats("hE", await bin(`dbg${s}_hE.bin`), g.state, 1);
+  stats("yF", await bin(`dbg${s}_yF.bin`), g.state, 2, 0.01);
+  stats("hF", await bin(`dbg${s}_hF.bin`), g.state, 3);
+}
+say("done");
+</script></body></html>
