@@ -22,10 +22,12 @@ uniform vec2  uCover;     // (S-W)/2, (S-H)/2 with S = max(W,H): square domain, 
 uniform float uSm1;       // S - 1
 uniform float uCrunchy;
 uniform float uCrispy[6];
-uniform int   uTess;      // 0 hex, 1 triangle, 2 square, 3 voronoi
+uniform int   uTess;      // 0 hex, 1 triangle, 2 square, 3 voronoi, 4 rhombille, 5 cairo, 6 penrose
 uniform vec2  uRotCS;     // cos, sin of the tessellation rotation
 uniform float uScale;
 uniform float uOffset;
+uniform float uPinch;     // cairo centre-segment length
+uniform float uGamma[5];  // penrose pentagrid offsets (sum 0)
 uniform int   uNPts;
 uniform vec2  uPts[160];
 uniform int   uFractal;   // 0 julia, 1 mandelbrot, 2 burning ship, 3 newton
@@ -78,6 +80,28 @@ uint mod6(uvec2 v) { return ((v.y % 6u) * 4u + v.x % 6u) % 6u; }              //
 vec2 uvOf(ivec2 px) { return (vec2(px) + uCover) / uSm1; }   // Python linspace(0,1,N)
 
 // ---- tessellations: returns edge, writes tile id ------------------------------
+// python _hex_round: pointy-top hex cell (circumradius 1) by cube rounding
+float hexRound(float x, float y, out float qx, out float qz) {
+  float cx = sqrt(3.0) / 3.0 * x - y / 3.0, cz = (2.0 / 3.0) * y, cy = -cx - cz;
+  qx = roundEven(cx); float qy = roundEven(cy); qz = roundEven(cz);
+  float dx = abs(qx - cx), dy = abs(qy - cy), dz = abs(qz - cz);
+  bool fx = dx > dy && dx > dz, fy = !fx && dy > dz;
+  if (fx) qx = -qy - qz;
+  if (fy) qy = -qx - qz;
+  if (!fx && !fy) qz = -qx - qy;
+  return max(max(abs(qx - cx), abs(qy - cy)), abs(qz - cz));
+}
+// python _tile_id: coordinates shifted non-negative (TILE_ID_OFFSET) before mixing
+uvec2 tileId(int a, int b, int c) {
+  return mulc64(a + 4096, 73856093u) ^ mulc64(b + 4096, 19349663u) ^ mulc64(c, 83492791u);
+}
+float segDist(vec2 p, vec2 a, vec2 b) {
+  vec2 ab = b - a;
+  float t = clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0);
+  return length(p - a - t * ab);
+}
+vec2 cairoMap(vec2 c, bool horiz, vec2 uv) { return c + (horiz ? uv : uv.yx); }
+
 float tessellate(vec2 p, out uvec2 tid) {
   float x = p.x, y = p.y;
   if (uTess == 3) {                              // voronoi (no rotation / scale)
@@ -95,16 +119,90 @@ float tessellate(vec2 p, out uvec2 tid) {
   float rx = x * uRotCS.x - y * uRotCS.y, ry = x * uRotCS.y + y * uRotCS.x;
   x = rx * uScale; y = ry * uScale;
   if (uTess == 0) {                              // hex, cube rounding
-    float cx = sqrt(3.0) / 3.0 * x - y / 3.0, cz = (2.0 / 3.0) * y, cy = -cx - cz;
-    float qx = roundEven(cx), qy = roundEven(cy), qz = roundEven(cz);
-    float dx = abs(qx - cx), dy = abs(qy - cy), dz = abs(qz - cz);
-    bool fx = dx > dy && dx > dz, fy = !fx && dy > dz;
-    if (fx) qx = -qy - qz;
-    if (fy) qy = -qx - qz;
-    if (!fx && !fy) qz = -qx - qy;
-    float d = max(max(abs(qx - cx), abs(qy - cy)), abs(qz - cz));
+    float qx, qz;
+    float d = hexRound(x, y, qx, qz);
     tid = mulc64(int(qx), 73856093u) ^ mulc64(int(qz), 19349663u);
     return clamp(1.0 - d * 2.0, 0.0, 1.0);
+  }
+  if (uTess == 4) {                              // rhombille: hex split by 3 spokes
+    float qx, qz;
+    hexRound(x, y, qx, qz);
+    vec2 o = vec2(x - sqrt(3.0) * (qx + qz / 2.0), y - 1.5 * qz);
+    const float TAU = 6.283185307179586;
+    float k = min(floor(mod(atan(o.y, o.x) - TAU / 4.0, TAU) / (TAU / 3.0)), 2.0);
+    float h = sqrt(3.0) / 2.0;
+    float d = h - max(max(abs(o.x), abs(0.5 * o.x + h * o.y)), abs(-0.5 * o.x + h * o.y));
+    vec2 sp[3] = vec2[3](vec2(0.0, 1.0), vec2(-h, -0.5), vec2(h, -0.5));
+    for (int i = 0; i < 3; i++) {
+      float t = dot(o, sp[i]);
+      d = min(d, t > 0.0 ? abs(o.x * sp[i].y - o.y * sp[i].x) : length(o));
+    }
+    tid = tileId(int(qx), int(qz), int(k));
+    return clamp(d * 2.5, 0.0, 1.0);
+  }
+  if (uTess == 5) {                              // cairo pentagons
+    float a = (1.0 - uPinch) / 2.0;
+    vec2 ij = floor(vec2(x, y));
+    int ci = int(ij.x), cj = int(ij.y);
+    bool horiz = ((ci + cj) & 1) == 0;
+    vec2 loc = vec2(x, y) - ij;
+    float cu = horiz ? loc.x : loc.y, cv = horiz ? loc.y : loc.x;
+    float w = a * (1.0 - 2.0 * abs(cv - 0.5));
+    int side = cu < w ? 0 : (1.0 - cu < w ? 1 : (cv >= 0.5 ? 2 : 3));   // left right top bottom
+    int bx = ci + int(horiz ? side == 1 : side == 2);
+    int by = cj + int(horiz ? side == 2 : side == 1);
+    int vert = int(horiz ? side <= 1 : side >= 2);
+    float d = 1e30;
+    vec2 L = vec2(a, 0.5), R = vec2(1.0 - a, 0.5);
+    for (int di = -1; di <= 1; di++) for (int dj = -1; dj <= 1; dj++) {
+      vec2 c = ij + vec2(float(di), float(dj));
+      bool hz = (((ci + di) + (cj + dj)) & 1) == 0;
+      vec2 pp = vec2(x, y);
+      d = min(d, segDist(pp, cairoMap(c, hz, L), cairoMap(c, hz, R)));
+      d = min(d, segDist(pp, cairoMap(c, hz, vec2(0.0, 0.0)), cairoMap(c, hz, L)));
+      d = min(d, segDist(pp, cairoMap(c, hz, vec2(0.0, 1.0)), cairoMap(c, hz, L)));
+      d = min(d, segDist(pp, cairoMap(c, hz, vec2(1.0, 0.0)), cairoMap(c, hz, R)));
+      d = min(d, segDist(pp, cairoMap(c, hz, vec2(1.0, 1.0)), cairoMap(c, hz, R)));
+    }
+    tid = tileId(bx, by, vert);
+    return clamp(d * 3.5, 0.0, 1.0);
+  }
+  if (uTess == 6) {                              // penrose P3 via de Bruijn pentagrid
+    vec2 E[5];
+    vec2 G = vec2(0.0);
+    for (int j = 0; j < 5; j++) {
+      float ang = 6.283185307179586 * float(j) / 5.0;
+      E[j] = vec2(cos(ang), sin(ang));
+      G += uGamma[j] * E[j];
+    }
+    vec2 X = vec2(x, y), z = 0.4 * (X - G);
+    int pairIx = 0;
+    float bestS = -1e30;                          // float32 can leave a pixel a hair outside
+    uvec2 bestTid = uvec2(0u);                    // every candidate: keep the closest one
+    for (int r = 0; r < 5; r++) for (int s = r + 1; s < 5; s++) {
+      vec2 er = E[r], es = E[s];
+      float det = er.x * es.y - er.y * es.x;
+      for (int dr = 0; dr <= 1; dr++) for (int ds = 0; ds <= 1; ds++) {
+        float nr = floor(dot(z, er) + uGamma[r]) + float(dr);
+        float ns = floor(dot(z, es) + uGamma[s]) + float(ds);
+        float br = nr - uGamma[r], bs = ns - uGamma[s];
+        vec2 ip = vec2(br * es.y - bs * er.y, er.x * bs - es.x * br) / det;
+        vec2 v = (nr - 1.0) * er + (ns - 1.0) * es;
+        for (int j = 0; j < 5; j++)
+          if (j != r && j != s) v += floor(dot(ip, E[j]) + uGamma[j]) * E[j];
+        vec2 o = X - v;
+        float al = (o.x * es.y - o.y * es.x) / det, be = (er.x * o.y - er.y * o.x) / det;
+        if (al >= 0.0 && al < 1.0 && be >= 0.0 && be < 1.0) {
+          tid = tileId(int(nr), int(ns), pairIx);
+          return clamp(min(min(al, 1.0 - al), min(be, 1.0 - be)) * abs(det) * 2.5, 0.0, 1.0);
+        }
+        float sIn = min(min(al, 1.0 - al), min(be, 1.0 - be));
+        if (sIn > bestS) { bestS = sIn; bestTid = tileId(int(nr), int(ns), pairIx); }
+      }
+      pairIx++;
+    }
+    tid = bestTid;                               // python (float64) always finds a containing rhomb
+    return 0.0;                                  // on a boundary: edge distance 0
   }
   if (uTess == 1) {                              // triangle
     float a = y * 2.0 / sqrt(3.0), b = x - a / 2.0;
@@ -304,7 +402,7 @@ void main() {
   o = vec4(fuegoize(c.x, c.y, uint(c.z)), 0.0, 0.0, 0.0);
 }`;
 
-const TESS = { hex: 0, triangle: 1, square: 2, voronoi: 3 };
+const TESS = { hex: 0, triangle: 1, square: 2, voronoi: 3, rhombille: 4, cairo: 5, penrose: 6 };
 const FRAC = { julia: 0, mandelbrot: 1, burning_ship: 2, newton: 3 };
 // must match python MANDELBROT_SPOTS
 const MANDELBROT_SPOTS = [[-0.743643887, 0.131825904, 0.004], [-0.10109636, 0.95628651, 0.004],
@@ -387,6 +485,8 @@ export function createHelix(canvas) {
     gl.uniform2f(u("uRotCS"), Math.cos(tp.rot || 0), Math.sin(tp.rot || 0));
     gl.uniform1f(u("uScale"), tp.scale || 1);
     gl.uniform1f(u("uOffset"), tp.offset || 0);
+    gl.uniform1f(u("uPinch"), tp.pinch || 0.5);
+    gl.uniform1fv(u("uGamma[0]"), tp.gamma || [0, 0, 0, 0, 0]);
     const pts = tp.points || [];
     gl.uniform1i(u("uNPts"), pts.length);
     if (pts.length) gl.uniform2fv(u("uPts[0]"), new Float32Array(pts.flat()));
@@ -523,6 +623,12 @@ export function randomScene(rand = Math.random) {
     triangle: () => ({ rot: uni(0, Math.PI), scale: uni(8, 22) }),
     square: () => ({ rot: uni(0, Math.PI / 2), scale: uni(5, 20), offset: uni(0, 1) }),
     voronoi: () => ({ points: Array.from({ length: 40 + Math.floor(rand() * 120) }, () => [uni(-1.1, 1.1), uni(-1.1, 1.1)]) }),
+    rhombille: () => ({ rot: uni(0, Math.PI), scale: uni(6, 18) }),
+    cairo: () => ({ rot: uni(0, Math.PI / 2), scale: uni(5, 16), pinch: uni(0.4, 0.7) }),
+    penrose: () => {
+      const g = Array.from({ length: 5 }, () => rand()), m = g.reduce((a, b) => a + b) / 5;
+      return { gamma: g.map((v) => v - m), rot: uni(0, Math.PI), scale: uni(4, 12) };
+    },
   }[tessellation]();
   const fractal_params = {
     julia: () => ({ angle: uni(0, 2 * Math.PI) }),

@@ -35,13 +35,14 @@ for (const mode of ["fma", "nofma"]) {
 
 const size = parseInt((await (await fetch(D + "info.txt")).text()).split(" ")[1]);
 const pyPixels = async (s) => {
-  const img = new Image(); img.src = D + `py${s}.png`; await img.decode();
+  // createImageBitmap, not <img>.decode(): decode can stall in a hidden/background tab
+  const img = await createImageBitmap(await (await fetch(D + `py${s}.png`)).blob());
   const cv = new OffscreenCanvas(size, size), ctx = cv.getContext("2d");
   ctx.drawImage(img, 0, 0);
   return ctx.getImageData(0, 0, size, size).data;
 };
 const results = [];
-for (let s = 1; s <= 12; s++) {
+for (let s = 1; s <= 15; s++) {
   const scene = await (await fetch(D + `scene${s}.json`)).json();
   helix.renderFrame(scene, sceneKnobs(scene), size, size, { grid: size });   // exact equalisation
   const g = new Uint8Array(size * size * 4);

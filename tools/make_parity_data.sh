@@ -1,12 +1,20 @@
 #!/bin/sh
 # Reference data for tools/parity.html (generated, not committed):
-#   scenes + Python renders for seeds 1..12, and the C++ Fuegoize dumps as binaries.
+#   scenes + Python renders for seeds 1..15 (13-15 pin one newer tiling each),
+#   and the C++ Fuegoize dumps as binaries.
 set -e
 cd "$(dirname "$0")/.."
 OUT=tools/parity-data; SIZE=${SIZE:-512}; T="${TMPDIR:-/tmp}"
 mkdir -p "$OUT"
 for s in 1 2 3 4 5 6 7 8 9 10 11 12; do
   python3 -B python/fuego_viz.py --seed $s --export-scene > "$OUT/scene$s.json"
+done
+# one scene per newer tiling, so each is always covered. Julia, not a random
+# fractal: 6-root Newton diverges in float32 and would mask the tiling result.
+python3 -B python/fuego_viz.py --seed 13 --tess rhombille --fractal julia --export-scene > "$OUT/scene13.json"
+python3 -B python/fuego_viz.py --seed 14 --tess cairo --fractal julia --export-scene > "$OUT/scene14.json"
+python3 -B python/fuego_viz.py --seed 15 --tess penrose --fractal julia --export-scene > "$OUT/scene15.json"
+for s in $(seq 1 15); do
   python3 -B python/fuego_viz.py --size $SIZE --scene "$OUT/scene$s.json" --out "$OUT/py$s.png" > /dev/null
 done
 ./python/verify_port.sh > /dev/null
@@ -29,7 +37,7 @@ import sys, json, numpy as np
 sys.path.insert(0, "python")
 import fuego_viz as fz
 out, size = sys.argv[1], int(sys.argv[2])
-for s in (2, 9):
+for s in (2, 9, 13, 14, 15):
     dbg = {}
     fz.render(size, json.load(open(f"{out}/scene{s}.json")), debug=dbg)
     for k, v in dbg.items():

@@ -20,7 +20,7 @@ const stats = (name, py, gpu, ch, tol = 1e-4) => {      // gpu: RGBA interleaved
   const n = py.length;
   say(`  ${name.padEnd(10)} |d|<=${tol}: ${(100 * eq / n).toFixed(2)}%   |d|>0.02: ${(100 * big / n).toFixed(2)}%   mean ${(sum / n).toExponential(2)}  max ${maxd.toFixed(4)}`);
 };
-for (const s of [2, 9]) {
+for (const s of [2, 9, 13, 14, 15]) {
   const scene = await (await fetch(D + `scene${s}.json`)).json();
   helix.renderFrame(scene, sceneKnobs(scene), size, size, { grid: size });   // exact equalisation
   const g = helix.readStages();

@@ -121,12 +121,11 @@ def _rot(x, y, a):
     return x * c - y * s, x * s + y * c
 
 
-def tess_hex(x, y, p):
-    x, y = _rot(x, y, p["rot"])
-    x, y = x * p["scale"], y * p["scale"]
+def _hex_round(x, y):
+    """Pointy-top hex cell (circumradius 1) containing (x, y), by cube rounding.
+    Returns axial (rx, rz) and the cube distance d from the cell centre (0.5 at the edge)."""
     q = (np.sqrt(3) / 3 * x - y / 3)
     r = (2 / 3) * y
-    # cube round
     cx, cz = q, r
     cy = -cx - cz
     rx, ry, rz = np.round(cx), np.round(cy), np.round(cz)
@@ -137,8 +136,149 @@ def tess_hex(x, y, p):
     ry = np.where(fy, -rx - rz, ry)
     rz = np.where(~fx & ~fy, -rx - ry, rz)
     d = np.maximum(np.maximum(np.abs(rx - cx), np.abs(ry - cy)), np.abs(rz - cz))
+    return rx, rz, d
+
+
+TILE_ID_OFFSET = 1 << 12
+
+
+def _tile_id(a, b, c=0):
+    """int64 tile id from small integer coordinates (|a|, |b| < 2^12).
+
+    Shifting a, b to non-negative first matters: the unshifted mix used by
+    hex/triangle/square gives tiles (a, b) and (-a, -b) the same id about a
+    third of the time, and the image is centred on the origin, so mirrored
+    tiles share colours. The shifted mix is collision-free over |a|, |b| <= 60."""
+    return ((np.asarray(a).astype(np.int64) + TILE_ID_OFFSET) * 73856093) \
+        ^ ((np.asarray(b).astype(np.int64) + TILE_ID_OFFSET) * 19349663) \
+        ^ (np.asarray(c).astype(np.int64) * 83492791)
+
+
+def _seg_dist(x, y, ax, ay, bx, by):
+    """Distance from points (x, y) to segment a-b (arrays broadcast)."""
+    dx, dy = bx - ax, by - ay
+    t = np.clip(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0, 1)
+    return np.hypot(x - ax - t * dx, y - ay - t * dy)
+
+
+def tess_hex(x, y, p):
+    x, y = _rot(x, y, p["rot"])
+    x, y = x * p["scale"], y * p["scale"]
+    rx, rz, d = _hex_round(x, y)
     tid = (rx.astype(np.int64) * 73856093) ^ (rz.astype(np.int64) * 19349663)
     return tid, np.clip(1 - d * 2, 0, 1).astype(F32)
+
+
+def tess_rhombille(x, y, p):
+    """Rhombille: every hex cell split into three 60/120-degree rhombi by spokes
+    from its centre to alternate vertices (90, 210, 330 degrees)."""
+    x, y = _rot(x, y, p["rot"])
+    x, y = x * p["scale"], y * p["scale"]
+    rx, rz, _ = _hex_round(x, y)
+    px, py = x - np.sqrt(3) * (rx + rz / 2), y - 1.5 * rz          # offset from the cell centre
+    k = np.minimum(np.floor(np.mod(np.arctan2(py, px) - np.pi / 2, 2 * np.pi) / (2 * np.pi / 3)), 2)
+    h = np.sqrt(3) / 2
+    d = h - np.maximum(np.maximum(np.abs(px), np.abs(0.5 * px + h * py)), np.abs(-0.5 * px + h * py))
+    for vx, vy in ((0.0, 1.0), (-h, -0.5), (h, -0.5)):                # the three spokes
+        t = px * vx + py * vy
+        d = np.minimum(d, np.where(t > 0, np.abs(px * vy - py * vx), np.hypot(px, py)))
+    return _tile_id(rx, rz, k), np.clip(d * 2.5, 0, 1).astype(F32)
+
+
+def _cairo_segments(ci, cj, a):
+    """The five tiling edges inside unit cell (ci, cj) as (ax, ay, bx, by) tuples.
+    Canonical cell: segment L-R through the centre, each end joined to the two
+    nearest corners; cells alternate horizontal / vertical by (ci + cj) parity."""
+    horiz = (ci + cj) % 2 == 0
+    L, R = (a, 0.5), (1 - a, 0.5)
+    segs = [(L, R), ((0, 0), L), ((0, 1), L), ((1, 0), R), ((1, 1), R)]
+    out = []
+    for (u0, v0), (u1, v1) in segs:
+        out.append((ci + np.where(horiz, u0, v0), cj + np.where(horiz, v0, u0),
+                    ci + np.where(horiz, u1, v1), cj + np.where(horiz, v1, u1)))
+    return out
+
+
+def tess_cairo(x, y, p):
+    """Cairo pentagonal tiling. Each pentagon = a trapezoid in one cell plus the
+    triangle across that cell border, so a pentagon is identified by its border."""
+    x, y = _rot(x, y, p["rot"])
+    x, y = x * p["scale"], y * p["scale"]
+    a = (1 - p["pinch"]) / 2
+    i, j = np.floor(x), np.floor(y)
+    horiz = (i + j) % 2 == 0
+    cu = np.where(horiz, x - i, y - j)                               # canonical coordinates
+    cv = np.where(horiz, y - j, x - i)
+    w = a * (1 - 2 * np.abs(cv - 0.5))
+    side = np.where(cu < w, 0, np.where(1 - cu < w, 1, np.where(cv >= 0.5, 2, 3)))   # left right top bottom
+    # border hosting the pentagon: (bx, by, vertical?) per side, horizontal / vertical cell
+    bx = i + np.where(horiz, side == 1, side == 2)
+    by = j + np.where(horiz, side == 2, side == 1)
+    vert = np.where(horiz, side <= 1, side >= 2)
+    d = np.full(x.shape, np.inf)
+    for di in (-1, 0, 1):                                            # edges from the 3x3 neighbourhood
+        for dj in (-1, 0, 1):
+            for ax, ay, bx2, by2 in _cairo_segments(i + di, j + dj, a):
+                d = np.minimum(d, _seg_dist(x, y, ax, ay, bx2, by2))
+    return _tile_id(bx, by, vert), np.clip(d * 3.5, 0, 1).astype(F32)
+
+
+PENROSE_E = np.stack([np.cos(2 * np.pi * np.arange(5) / 5), np.sin(2 * np.pi * np.arange(5) / 5)], 1)
+PENROSE_PAIRS = [(r, s) for r in range(5) for s in range(r + 1, 5)]
+PENROSE_OFFSETS = (0, 1)   # line offsets searched around the pentagrid estimate (measured sufficient)
+
+
+def tess_penrose(x, y, p):
+    """Penrose P3 rhombs by de Bruijn's pentagrid (offsets gamma sum to 0).
+    The pentagrid point under tiling point X is about z = 2/5 (X - sum gamma_j e_j);
+    each candidate rhomb is the dual of a grid-line crossing near z, and the one
+    whose parallelogram contains X wins (first in search order)."""
+    x, y = _rot(x, y, p["rot"])
+    x, y = x * p["scale"], y * p["scale"]
+    g = np.asarray(p["gamma"], dtype=np.float64)
+    E = PENROSE_E
+    shape = x.shape
+    X, Y = x.ravel(), y.ravel()
+    zx = 0.4 * (X - g @ E[:, 0])
+    zy = 0.4 * (Y - g @ E[:, 1])
+    tid = np.zeros(X.size, dtype=np.int64)
+    edge = np.zeros(X.size)
+    todo = np.arange(X.size)
+    for pair_ix, (r, s) in enumerate(PENROSE_PAIRS):
+        er, es = E[r], E[s]
+        det = er[0] * es[1] - er[1] * es[0]
+        sin_t = abs(det)
+        for dr in PENROSE_OFFSETS:
+            for ds in PENROSE_OFFSETS:
+                if todo.size == 0:
+                    break
+                px, py, qx, qy = X[todo], Y[todo], zx[todo], zy[todo]
+                nr = np.floor(qx * er[0] + qy * er[1] + g[r]) + dr
+                ns = np.floor(qx * es[0] + qy * es[1] + g[s]) + ds
+                # crossing of grid lines r = nr and s = ns
+                br, bs = nr - g[r], ns - g[s]
+                ix = (br * es[1] - bs * er[1]) / det
+                iy = (er[0] * bs - es[0] * br) / det
+                vx = (nr - 1) * er[0] + (ns - 1) * es[0]
+                vy = (nr - 1) * er[1] + (ns - 1) * es[1]
+                for j in range(5):
+                    if j != r and j != s:
+                        kj = np.floor(ix * E[j, 0] + iy * E[j, 1] + g[j])
+                        vx = vx + kj * E[j, 0]
+                        vy = vy + kj * E[j, 1]
+                ox, oy = px - vx, py - vy
+                al = (ox * es[1] - oy * es[0]) / det
+                be = (er[0] * oy - er[1] * ox) / det
+                hit = (al >= 0) & (al < 1) & (be >= 0) & (be < 1)
+                if hit.any():
+                    idx = todo[hit]
+                    tid[idx] = _tile_id(nr[hit], ns[hit], pair_ix)
+                    edge[idx] = np.minimum(np.minimum(al[hit], 1 - al[hit]),
+                                           np.minimum(be[hit], 1 - be[hit])) * sin_t
+                    todo = todo[~hit]
+    if todo.size:
+        raise RuntimeError(f"penrose: {todo.size} pixels outside every searched rhomb")
+    return tid.reshape(shape), np.clip(edge * 2.5, 0, 1).astype(F32).reshape(shape)
 
 
 def tess_triangle(x, y, p):
@@ -197,6 +337,9 @@ TESSELLATIONS = {
     "triangle": tess_triangle,
     "square": tess_square,
     "voronoi": tess_voronoi,
+    "rhombille": tess_rhombille,
+    "cairo": tess_cairo,
+    "penrose": tess_penrose,
 }
 
 
@@ -211,6 +354,11 @@ TESS_DRAW = {
     "square": lambda rng: {"rot": rng.uniform(0, np.pi / 2), "scale": rng.uniform(5, 20),
                            "offset": rng.uniform(0, 1)},
     "voronoi": _draw_voronoi,
+    "rhombille": lambda rng: {"rot": rng.uniform(0, np.pi), "scale": rng.uniform(6, 18)},
+    "cairo": lambda rng: {"rot": rng.uniform(0, np.pi / 2), "scale": rng.uniform(5, 16),
+                          "pinch": rng.uniform(0.4, 0.7)},
+    "penrose": lambda rng: (lambda g: {"rot": rng.uniform(0, np.pi), "scale": rng.uniform(4, 12),
+                                       "gamma": (g - g.mean()).tolist()})(rng.uniform(0, 1, 5)),
 }
 
 
